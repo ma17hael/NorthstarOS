@@ -6,6 +6,7 @@ use super::memory_map::{MEMORY_MAP_VIRTUAL_BASE, ReservedMemoryMap};
 use super::{EFI_LOAD_ERROR, read_exact_at, stage::StageReport};
 
 use super::stack::{KernelStack, STACK_GUARD_VIRTUAL, STACK_PAGES, STACK_VIRTUAL_BASE};
+use crate::arch::descriptors::{self, DESCRIPTOR_PAGES, DescriptorTables};
 use crate::arch::transition;
 use crate::arch::x86_64::{self, CpuState};
 use crate::elf::header::ElfHeader;
@@ -36,6 +37,7 @@ const PAGE_WRITABLE: u8 = 2;
 const PAGE_EXECUTABLE: u8 = 4;
 
 const TRANSITION_TABLE_PAGES: usize = 3;
+const TRANSITION_ALLOCATION_PAGES: usize = TRANSITION_TABLE_PAGES + DESCRIPTOR_PAGES;
 
 pub(super) struct MappingReport {
     pub pml4_physical: u64,
@@ -52,6 +54,7 @@ pub(super) struct MappingReport {
 pub(super) struct TransitionMapping {
     pub code_address: u64,
     pub tables_physical: u64,
+    pub descriptors: DescriptorTables,
 }
 
 pub(super) fn build_kernel_mapping(
@@ -190,7 +193,7 @@ pub(super) fn build_kernel_mapping(
         (services.allocate_pages)(
             ALLOCATE_ANY_PAGES,
             EFI_LOADER_DATA,
-            TABLE_PAGES,
+            TRANSITION_ALLOCATION_PAGES,
             &mut tables_physical,
         )
     };
@@ -414,7 +417,7 @@ pub(super) fn release_kernel_mapping(
 ) -> Result<(), EfiStatus> {
     let transition_status = match mapping.transition {
         Some(transition) => unsafe {
-            (services.free_pages)(transition.tables_physical, TRANSITION_TABLE_PAGES)
+            (services.free_pages)(transition.tables_physical, TRANSITION_ALLOCATION_PAGES)
         },
         None => EFI_SUCCESS,
     };
@@ -693,6 +696,31 @@ pub(super) fn map_transition(
         {
             return Err(EFI_LOAD_ERROR);
         }
+        // Les deux pages de descripteurs se trouvent
+        // immediatement apres PDPT, PD et PT.
+        let descriptors_physical = tables_physical
+            .checked_add(TRANSITION_TABLE_PAGES as u64 * PAGE_SIZE)
+            .ok_or(EFI_LOAD_ERROR)?;
+
+        let last_descriptor_page = descriptors_physical
+            .checked_add(PAGE_SIZE)
+            .ok_or(EFI_LOAD_ERROR)?;
+
+        if descriptors_physical & !physical_mask != 0 || last_descriptor_page & !physical_mask != 0
+        {
+            return Err(EFI_LOAD_ERROR);
+        }
+
+        let fault_handler = transition::fault_address();
+        // Le gestionnaire doit se trouver dans
+        // la page executable deja mappee
+        if fault_handler < code_address || fault_handler >= code_end {
+            return Err(EFI_LOAD_ERROR);
+        }
+        // SAFETY:
+        // les deux pages appartiennent a notre
+        // allocation et sont encore accessible sous UEFI
+        let descriptors = unsafe { descriptors::prepare(descriptors_physical, fault_handler) }?;
         // Relier la branche à la PML4 existante.
         // Cette operation est effectuee en dernier.
         let root = unsafe { slice::from_raw_parts_mut(root_address as *mut u64, TABLE_ENTRIES) };
@@ -706,6 +734,7 @@ pub(super) fn map_transition(
         Ok(TransitionMapping {
             code_address,
             tables_physical,
+            descriptors,
         })
     })();
 
@@ -716,7 +745,7 @@ pub(super) fn map_transition(
         }
         Err(status) => {
             let free_status =
-                unsafe { (services.free_pages)(tables_physical, TRANSITION_TABLE_PAGES) };
+                unsafe { (services.free_pages)(tables_physical, TRANSITION_ALLOCATION_PAGES) };
 
             if free_status != EFI_SUCCESS {
                 return Err(free_status);

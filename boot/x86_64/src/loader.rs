@@ -533,6 +533,32 @@ pub fn prepare_kernel(
                 Transition identity mapping verified\n",
             )?;
 
+            console.write_ascii("\nGDT physical address: ")?;
+            console.write_hex_u64(transition.descriptors.gdt_physical)?;
+
+            console.write_ascii("\nIDT physical address: ")?;
+            console.write_hex_u64(transition.descriptors.idt_physical)?;
+
+            console.write_ascii("\nGDTR physical address: ")?;
+            console.write_hex_u64(transition.descriptors.gdtr_physical)?;
+
+            console.write_ascii("\nIDTR physical address: ")?;
+            console.write_hex_u64(transition.descriptors.idtr_physical)?;
+
+            console.write_ascii("\nEmergency handler address: ")?;
+            console.write_hex_u64(transition.descriptors.fault_handler)?;
+
+            console.write_ascii(
+                "\nGDT entries: 3\n\
+                IDT entries: 256\n\
+                GDT limit: 0x0017\n\
+                IDT limit: 0x0FFF\n\
+                Descriptor allocation: 2 pages\n\
+                GDT structure verified\n\
+                IDT structure verified\n\
+                Descriptor tables prepared not loaded\n",
+            )?;
+
             console.write_ascii("\nPreparedKernel initialized successfully\n")?;
 
             Ok(())

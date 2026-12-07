@@ -9,6 +9,7 @@ mod stage;
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
+use crate::arch::descriptors;
 use crate::arch::x86_64;
 use crate::console::Console;
 use crate::elf::{ElfHeader, PT_LOAD, ProgramHeader};
@@ -511,6 +512,25 @@ pub fn prepare_kernel(
             let cpu = unsafe { x86_64::inspect_cpu() }?;
 
             mapping::map_transition(&mut mapping, services, &cpu)?;
+
+            mapping::map_descriptor_tables(&mapping, &cpu)?;
+
+            console.write_ascii("\nMapping GDT and IDT for transition...")?;
+
+            console.write_ascii("\nGDT virtual address: ")?;
+            console.write_hex_u64(descriptors::GDT_VIRTUAL_BASE)?;
+
+            console.write_ascii("\nIDT virtual address: ")?;
+            console.write_hex_u64(descriptors::IDT_VIRTUAL_BASE)?;
+
+            console.write_ascii(
+                "\nGDT identity mapping verified\n\
+                IDT identity mapping verified\n\
+                GDT Higher Half mapping verified\n\
+                IDT Higher Half mapping verified\n\
+                Descriptor permissions: read-only, NX\n\
+                Descriptor mappings prepared, not activated\n",
+            )?;
 
             let transition = mapping.transition.as_ref().ok_or(EFI_LOAD_ERROR)?;
 

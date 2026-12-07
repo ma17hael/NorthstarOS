@@ -6,7 +6,9 @@ use super::memory_map::{MEMORY_MAP_VIRTUAL_BASE, ReservedMemoryMap};
 use super::{EFI_LOAD_ERROR, read_exact_at, stage::StageReport};
 
 use super::stack::{KernelStack, STACK_GUARD_VIRTUAL, STACK_PAGES, STACK_VIRTUAL_BASE};
-use crate::arch::descriptors::{self, DESCRIPTOR_PAGES, DescriptorTables};
+use crate::arch::descriptors::{
+    self, DESCRIPTOR_PAGES, DescriptorTables, GDT_VIRTUAL_BASE, IDT_VIRTUAL_BASE,
+};
 use crate::arch::transition;
 use crate::arch::x86_64::{self, CpuState};
 use crate::elf::header::ElfHeader;
@@ -193,7 +195,7 @@ pub(super) fn build_kernel_mapping(
         (services.allocate_pages)(
             ALLOCATE_ANY_PAGES,
             EFI_LOADER_DATA,
-            TRANSITION_ALLOCATION_PAGES,
+            TABLE_PAGES,
             &mut tables_physical,
         )
     };
@@ -651,7 +653,7 @@ pub(super) fn map_transition(
         (services.allocate_pages)(
             ALLOCATE_ANY_PAGES,
             EFI_LOADER_DATA,
-            TRANSITION_TABLE_PAGES,
+            TRANSITION_ALLOCATION_PAGES,
             &mut tables_physical,
         )
     };
@@ -754,4 +756,117 @@ pub(super) fn map_transition(
             Err(status)
         }
     }
+}
+
+pub(super) fn map_descriptor_tables(
+    mapping: &MappingReport,
+    cpu: &CpuState,
+) -> Result<(), EfiStatus> {
+    let transition = mapping.transition.as_ref().ok_or(EFI_LOAD_ERROR)?;
+
+    if !cpu.validate() || !cpu.nx_enabled() || !cpu.write_protect_enabled() {
+        return Err(EFI_LOAD_ERROR);
+    }
+
+    let physical_mask = cpu.physical_address_mask();
+    let code_address = transition.code_address;
+
+    let gdt_physical = transition.descriptors.gdt_physical;
+    let idt_physical = transition.descriptors.idt_physical;
+
+    let physical_pages = [gdt_physical, idt_physical];
+    let virtual_pages = [GDT_VIRTUAL_BASE, IDT_VIRTUAL_BASE];
+    // Notre prototype utilise une seule table PT
+    // pour les mappings d'identite de transition.
+    // Les trois pages doivent donc appartenir
+    // a la meme region physique de 2 Mio.
+    for physical in physical_pages {
+        if physical == 0
+            || !physical.is_multiple_of(PAGE_SIZE)
+            || physical & !physical_mask != 0
+            || physical >> 21 != code_address >> 21
+            || physical == code_address
+        {
+            return Err(EFI_LOAD_ERROR);
+        }
+    }
+    // Table PT de la branche Lower Half :
+    // PDPT, PD, PT de transition
+    let identity_pt_physical = transition
+        .tables_physical
+        .checked_add(2 * PAGE_SIZE)
+        .ok_or(EFI_LOAD_ERROR)?;
+    // Table PT de la branche Higher Half :
+    // PML4, PDPT, PD, PT du noyau.
+    let kernel_pt_physical = mapping
+        .pml4_physical
+        .checked_add(3 * PAGE_SIZE)
+        .ok_or(EFI_LOAD_ERROR)?;
+
+    for physical in [identity_pt_physical, kernel_pt_physical] {
+        if physical == 0 || physical & !physical_mask != 0 {
+            return Err(EFI_LOAD_ERROR);
+        }
+    }
+
+    let identity_address = usize::try_from(identity_pt_physical).map_err(|_| EFI_LOAD_ERROR)?;
+    let kernel_address = usize::try_from(kernel_pt_physical).map_err(|_| EFI_LOAD_ERROR)?;
+    // SAFETY:
+    // Les deux tables PT sont reservees,
+    // physiquement accessible sous UEFI
+    // et pas encore activés dans CR3.
+    let identity_pt =
+        unsafe { slice::from_raw_parts_mut(identity_address as *mut u64, TABLE_ENTRIES) };
+    let kernel_pt = unsafe { slice::from_raw_parts_mut(kernel_address as *mut u64, TABLE_ENTRIES) };
+    // Verifier le mapping du trampoline existant.
+    let code_index = ((code_address >> 12) & 0x1FF) as usize;
+
+    if identity_pt[code_index] != code_address | PRESENT {
+        return Err(EFI_LOAD_ERROR);
+    }
+    // Verification de toutes les entrees
+    // avant modification
+    for index in 0..physical_pages.len() {
+        let physical = physical_pages[index];
+        let virtual_address = virtual_pages[index];
+
+        let identity_index = ((physical >> 12) & 0x1FF) as usize;
+        let virtual_index = ((virtual_address >> 12) & 0x1FF) as usize;
+
+        if identity_pt[identity_index] != 0 || kernel_pt[virtual_index] != 0 {
+            return Err(EFI_LOAD_ERROR);
+        }
+    }
+    // GDT et IDT : presente
+    // en lecture seule et non executables.
+    let flags = PRESENT | NO_EXECUTE;
+
+    for index in 0..physical_pages.len() {
+        let physical = physical_pages[index];
+        let virtual_address = virtual_pages[index];
+
+        let identity_index = ((physical >> 12) & 0x1FF) as usize;
+        let virtual_index = ((virtual_address >> 12) & 0x1FF) as usize;
+
+        let entry = physical | flags;
+
+        identity_pt[identity_index] = entry;
+        kernel_pt[virtual_index] = entry;
+    }
+    // Verifier les quatres PTE installees
+    for index in 0..physical_pages.len() {
+        let physical = physical_pages[index];
+        let virtual_address = virtual_pages[index];
+
+        let identity_index = ((physical >> 12) & 0x1FF) as usize;
+        let virtual_index = ((virtual_address >> 12) & 0x1FF) as usize;
+
+        let expected = physical | flags;
+
+        if identity_pt[identity_index] != expected || kernel_pt[virtual_index] != expected {
+            return Err(EFI_LOAD_ERROR);
+        }
+    }
+
+    Ok(())
 }

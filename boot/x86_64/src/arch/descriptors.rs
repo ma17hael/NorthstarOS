@@ -7,6 +7,8 @@ const EFI_LOAD_ERROR: EfiStatus = (1usize << (usize::BITS - 1)) | 1;
 const PAGE_SIZE: usize = 4096;
 
 pub(crate) const DESCRIPTOR_PAGES: usize = 2;
+pub(crate) const GDT_VIRTUAL_BASE: u64 = 0xFFFF_8000_0009_0000;
+pub(crate) const IDT_VIRTUAL_BASE: u64 = GDT_VIRTUAL_BASE + 4096;
 
 const IDT_ENTRIES: usize = 256;
 const KERNEL_CODE_SELECTOR: u16 = 0x08;

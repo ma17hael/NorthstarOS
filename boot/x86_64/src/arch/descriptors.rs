@@ -1,3 +1,4 @@
+use core::arch::asm;
 use core::mem::size_of;
 use core::{ptr, slice};
 
@@ -99,7 +100,7 @@ pub(crate) unsafe fn prepare(
         .ok_or(EFI_LOAD_ERROR)?;
 
     let gdtr_physical = physical_base + GDTR_OFFSET as u64;
-    let idtr_physical = idt_physical + IDTR_OFFSET as u64;
+    let idtr_physical = physical_base + IDTR_OFFSET as u64;
 
     // Initialiser les deux pages
     unsafe {
@@ -143,4 +144,63 @@ pub(crate) unsafe fn prepare(
         idtr_physical,
         fault_handler,
     })
+}
+
+/// Installs the Northstar descriptor registers
+/// and verifies their values
+///
+/// # Safety
+///
+/// Must be called in Ring 0, after ExitBootServices,
+/// with interrupts disabled. Firmware identity mappings
+/// and the descriptor allocations must remain accessible
+pub(crate) unsafe fn install_and_verify(tables: &DescriptorTables) -> Result<(), EfiStatus> {
+    let gdtr_address = usize::try_from(tables.gdtr_physical).map_err(|_| EFI_LOAD_ERROR)?;
+    let idtr_address = usize::try_from(tables.idtr_physical).map_err(|_| EFI_LOAD_ERROR)?;
+
+    if gdtr_address == 0 || idtr_address == 0 {
+        return Err(EFI_LOAD_ERROR);
+    }
+
+    let expected_gdtr = table_pointer(tables.gdt_physical, (size_of::<[u64; 3]>() - 1) as u16);
+    let expected_idtr = table_pointer(tables.idt_physical, (PAGE_SIZE - 1) as u16);
+
+    let gdtr_source = gdtr_address as *const [u8; 10];
+    let idtr_source = idtr_address as *const [u8; 10];
+    // Verify the source descriptors before loading them
+    let stored_gdtr = unsafe { ptr::read_unaligned(gdtr_source) };
+    let stored_idtr = unsafe { ptr::read_unaligned(idtr_source) };
+
+    if stored_gdtr != expected_gdtr || stored_idtr != expected_idtr {
+        return Err(EFI_LOAD_ERROR);
+    }
+
+    let mut actual_gdtr = [0u8; 10];
+    let mut actual_idtr = [0u8; 10];
+    // SAFETY :
+    // The processor is in Ring 0 with interrupts
+    // disabled. Both pseudo-descriptors are valid.
+    // CR3 and the current stack remain unchanged.
+    unsafe {
+        asm!(
+            "lgdt [{gdtr}]",
+            "lidt [{idtr}]",
+            "sgdt [{gdtr_output}]",
+            "sidt [{idtr_output}]",
+
+            gdtr = in(reg) gdtr_source,
+            idtr = in(reg) idtr_source,
+
+            gdtr_output = in(reg) actual_gdtr.as_mut_ptr(),
+            idtr_output = in(reg) actual_idtr.as_mut_ptr(),
+
+            options(nostack, preserves_flags)
+        );
+    }
+
+    if actual_gdtr != expected_gdtr || actual_idtr != expected_idtr {
+        return Err(EFI_LOAD_ERROR);
+    }
+
+    Ok(())
 }

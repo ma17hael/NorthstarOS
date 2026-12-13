@@ -65,7 +65,13 @@ impl PreparedKernel {
             return Err(EFI_LOAD_ERROR);
         };
 
-        handoff::exit_boot_services_test(image_handle, services, &mut self.boot_info, reserved)
+        handoff::exit_boot_services_test(
+            image_handle,
+            services,
+            &mut self.boot_info,
+            reserved,
+            &self.mapping,
+        )
     }
 }
 

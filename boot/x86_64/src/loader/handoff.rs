@@ -9,6 +9,7 @@ use super::boot_info;
 use super::memory_map::{self, ReservedMemoryMap};
 use super::{EFI_LOAD_ERROR, boot_info::BootInfoAllocation, mapping::MappingReport};
 
+use crate::arch::descriptors;
 use crate::serial;
 use crate::uefi::EfiHandle;
 use crate::uefi::services::BootServices;
@@ -107,6 +108,7 @@ pub(super) fn exit_boot_services_test(
     services: &BootServices,
     allocation: &mut BootInfoAllocation,
     reserved: &ReservedMemoryMap,
+    mapping: &MappingReport,
 ) -> ! {
     serial::write_ascii("[HANDOFF] Entering final UEFI handoff\n");
 
@@ -123,6 +125,14 @@ pub(super) fn exit_boot_services_test(
         let status = unsafe { exit_boot_services(image_handle, snapshot.map_key) };
 
         if status == EFI_SUCCESS {
+            // SAFETY :
+            // ExitBootServices has completed successfully.
+            // Interrupts mus remain disabled while installing
+            // the Northstar descriptor tables.
+            unsafe {
+                asm!("cli", options(nomem, nostack));
+            }
+
             serial::write_ascii("[HANDOFF] ExitBootServices successful\n");
 
             // Ne plus utiliser services à partir d'ici.
@@ -139,6 +149,27 @@ pub(super) fn exit_boot_services_test(
 
             serial::write_ascii("[HANDOFF] Memory map address: ");
             serial_write_hex(allocation.value.memory_map.virtual_base);
+
+            serial::write_ascii("\n[HANDOFF] Installing Northstar GDTR/IDTR...\n");
+
+            let transition = match mapping.transition.as_ref() {
+                Some(transition) => transition,
+                None => fatal_handoff("[FATAL] Missing transition mapping: ", EFI_LOAD_ERROR),
+            };
+            // SAFETY:
+            // ExitBootServices has succeeded, interrupts are
+            // disabled, and the firmware CR3 is still active.
+            // The identity-mapped descriptor pages are retained
+            if let Err(status) = unsafe { descriptors::install_and_verify(&transition.descriptors) }
+            {
+                fatal_handoff("[FATAL] Descriptor installation failed: ", status);
+            }
+
+            serial::write_ascii(
+                "[HANDOFF] Northstar GDTR verified\n\
+                [HANDOFF] Northstar IDTR verified\n\
+                [HANDOFF] Descriptor registers installed\n",
+            );
 
             serial::write_ascii(
                 "\n[HANDOFF] UEFI handoff test successful\n\

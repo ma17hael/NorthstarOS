@@ -39,7 +39,13 @@ const PAGE_WRITABLE: u8 = 2;
 const PAGE_EXECUTABLE: u8 = 4;
 
 const TRANSITION_TABLE_PAGES: usize = 3;
-const TRANSITION_ALLOCATION_PAGES: usize = TRANSITION_TABLE_PAGES + DESCRIPTOR_PAGES;
+const TRANSITION_STACK_GUARD_PAGES: usize = 1;
+const TRANSITION_STACK_PAGES: usize = 1;
+
+const TRANSITION_ALLOCATION_PAGES: usize = TRANSITION_TABLE_PAGES
+    + DESCRIPTOR_PAGES
+    + TRANSITION_STACK_GUARD_PAGES
+    + TRANSITION_STACK_PAGES;
 
 pub(super) struct MappingReport {
     pub pml4_physical: u64,
@@ -57,6 +63,10 @@ pub(super) struct TransitionMapping {
     pub code_address: u64,
     pub tables_physical: u64,
     pub descriptors: DescriptorTables,
+
+    pub stack_guard_physical: u64,
+    pub stack_physical: u64,
+    pub stack_top: u64,
 }
 
 pub(super) fn build_kernel_mapping(
@@ -723,6 +733,35 @@ pub(super) fn map_transition(
         // les deux pages appartiennent a notre
         // allocation et sont encore accessible sous UEFI
         let descriptors = unsafe { descriptors::prepare(descriptors_physical, fault_handler) }?;
+        // The transition stack follows descriptors pages
+        let stack_guard_physical = tables_physical
+            .checked_add((TRANSITION_ALLOCATION_PAGES + DESCRIPTOR_PAGES) as u64 * PAGE_SIZE)
+            .ok_or(EFI_LOAD_ERROR)?;
+        let stack_physical = stack_guard_physical
+            .checked_add(PAGE_SIZE)
+            .ok_or(EFI_LOAD_ERROR)?;
+        let stack_top = stack_physical
+            .checked_add(PAGE_SIZE)
+            .ok_or(EFI_LOAD_ERROR)?;
+        // The existing identity PT only covers one 2MiB region.
+        for physical in [stack_guard_physical, stack_physical] {
+            if !physical.is_multiple_of(PAGE_SIZE)
+                || physical & !physical_mask != 0
+                || physical >> 21 != code_address >> 21
+                || physical == code_address
+            {
+                return Err(EFI_LOAD_ERROR);
+            }
+        }
+        // Initialize the future transition stack
+        let stack_address = usize::try_from(stack_physical).map_err(|_| EFI_LOAD_ERROR)?;
+        // SAFETY :
+        // The page belongs to the allocation and is writable
+        // through the current firmware mapping
+        unsafe {
+            core::ptr::write_bytes(stack_address as *mut u8, 0, PAGE_SIZE as usize);
+        }
+
         // Relier la branche à la PML4 existante.
         // Cette operation est effectuee en dernier.
         let root = unsafe { slice::from_raw_parts_mut(root_address as *mut u64, TABLE_ENTRIES) };
@@ -737,6 +776,9 @@ pub(super) fn map_transition(
             code_address,
             tables_physical,
             descriptors,
+            stack_guard_physical,
+            stack_physical,
+            stack_top,
         })
     })();
 
@@ -866,6 +908,67 @@ pub(super) fn map_descriptor_tables(
         if identity_pt[identity_index] != expected || kernel_pt[virtual_index] != expected {
             return Err(EFI_LOAD_ERROR);
         }
+    }
+
+    Ok(())
+}
+
+pub(super) fn map_transition_stack(
+    mapping: &MappingReport,
+    cpu: &CpuState,
+) -> Result<(), EfiStatus> {
+    let transition = mapping.transition.as_ref().ok_or(EFI_LOAD_ERROR)?;
+
+    if !cpu.validate() || !cpu.nx_enabled() || !cpu.write_protect_enabled() {
+        return Err(EFI_LOAD_ERROR);
+    }
+
+    let physical_mask = cpu.physical_address_mask();
+
+    let guard = transition.stack_guard_physical;
+    let stack = transition.stack_physical;
+
+    if stack == 0
+        || !stack.is_multiple_of(PAGE_SIZE)
+        || guard.checked_add(PAGE_SIZE) != Some(stack)
+        || stack.checked_add(PAGE_SIZE) != Some(transition.stack_top)
+        || stack & !physical_mask != 0
+        || guard & !physical_mask != 0
+        || stack >> 21 != transition.code_address >> 21
+        || guard >> 21 != transition.code_address >> 21
+    {
+        return Err(EFI_LOAD_ERROR);
+    }
+
+    let pt_physical = transition
+        .tables_physical
+        .checked_add(2 * PAGE_SIZE)
+        .ok_or(EFI_LOAD_ERROR)?;
+    let pt_address = usize::try_from(pt_physical).map_err(|_| EFI_LOAD_ERROR)?;
+    // SAFETY:
+    // The table is allocated, writable and still
+    // accessible under the current firmware mapping.
+    let pt = unsafe { slice::from_raw_parts_mut(pt_address as *mut u64, TABLE_ENTRIES) };
+
+    let code_index = ((transition.code_address >> 12) & 0x1FF) as usize;
+    let guard_index = ((guard >> 12) & 0x1FF) as usize;
+    let stack_index = ((stack >> 12) & 0x1FF) as usize;
+
+    if stack_index != guard_index + 1
+        || stack_index == code_index
+        || pt[code_index] != (transition.code_address | PRESENT)
+        || pt[guard_index] != 0
+        || pt[stack_index] != 0
+    {
+        return Err(EFI_LOAD_ERROR);
+    }
+    // One writable, non-executable identity-mapped page.
+    let expected = stack | PRESENT | WRITABLE | NO_EXECUTE;
+
+    pt[stack_index] = expected;
+
+    if pt[stack_index] != expected || pt[guard_index] != 0 {
+        return Err(EFI_LOAD_ERROR);
     }
 
     Ok(())

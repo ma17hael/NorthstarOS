@@ -10,6 +10,7 @@ use super::memory_map::{self, ReservedMemoryMap};
 use super::{EFI_LOAD_ERROR, boot_info::BootInfoAllocation, mapping::MappingReport};
 
 use crate::arch::descriptors;
+use crate::arch::transition as cpu_transition;
 use crate::serial;
 use crate::uefi::EfiHandle;
 use crate::uefi::services::BootServices;
@@ -171,12 +172,24 @@ pub(super) fn exit_boot_services_test(
                 [HANDOFF] Descriptor registers installed\n",
             );
 
-            serial::write_ascii(
-                "\n[HANDOFF] UEFI handoff test successful\n\
-            [HANDOFF] CPU halted before CR3 switch\n",
-            );
+            if mapping.pml4_physical == 0
+                || !mapping.pml4_physical.is_multiple_of(4096)
+                || transition.stack_top == 0
+                || !transition.stack_top.is_multiple_of(16)
+            {
+                fatal_handoff("[FATAL] Invalid transition state: ", EFI_LOAD_ERROR);
+            }
 
-            halt_forever();
+            serial::write_ascii("[HANDOFF] Switching to Northstar CR3...\n");
+            // SAFETY:
+            // ExitBootServices has succeeded.
+            // Northstar GDTR/IDTR are installed.
+            // The identity-mapped transition code, stack,
+            // GDT and IDT are present in the new page tables.
+            // This function never returns.
+            unsafe {
+                cpu_transition::switch_cr3_for_test(mapping.pml4_physical, transition.stack_top)
+            }
         }
 
         if status != EFI_INVALID_PARAMETER {

@@ -518,8 +518,8 @@ pub fn prepare_kernel(
             let cpu = unsafe { x86_64::inspect_cpu() }?;
 
             mapping::map_transition(&mut mapping, services, &cpu)?;
-
             mapping::map_descriptor_tables(&mapping, &cpu)?;
+            mapping::map_transition_stack(&mapping, &cpu)?;
 
             console.write_ascii("\nMapping GDT and IDT for transition...")?;
 
